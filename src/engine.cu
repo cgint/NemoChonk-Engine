@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "nc_prefill_chunk.h"
 #include "nc_fitq2_knobs.h"
+#include "nc_nano_tune.h"
 #include "nc_weights.h"
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <math_constants.h>
 #include <memory>
 #include <string>
-#include <sys/stat.h>
 
 namespace nc {
 
@@ -849,6 +849,10 @@ void NemoChonkEngine::free_scratchpads() {
     scratch_.total_bytes = 0;
 }
 
+namespace {
+static const NanoTuneParams& get_nano_tune(bool init_pro6000 = false);
+}
+
 bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     model_dir_ = rt.model_dir;
     device_ = detect_device(rt.cuda_device);
@@ -1215,6 +1219,10 @@ bool NemoChonkEngine::init(const RuntimeConfig& rt) {
     set_smqa_fitq2_r13_opt(weights_.lm_head.mode == WeightQuantMode::FITQ2 && (tp_.world() == 2 || tp_.world() == 4));
     // Round 8 (Astra #5): Enable dense score + 3-pass register radix DSA on Nano (H=4, 2.32-2.73x faster @ 4K-12K, exact parity!).
     set_dsa_dense_fast_override(!is_flash_tp ? 1 : -1);
+    // Load after the DSA default so dsa_dense_fast=0 survives initialization.
+    if (use_pro6000_nano(device_, weights_.cfg.is_nano(), rt.tp_world)) {
+        get_nano_tune(/*init_pro6000=*/true);
+    }
     set_wide_residual_vec4_opt(weights_.lm_head.mode == WeightQuantMode::FITQ2 && tp_.world() >= 2);
     const bool is_fitq2_tp2_init  = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 2);
     const bool is_fitq2_tp4_init  = (weights_.lm_head.mode == WeightQuantMode::FITQ2) && (tp_.world() == 4);
@@ -12669,7 +12677,7 @@ void NemoChonkEngine::forward_mtp_cache_only_lanes(
         const int c_sbex4 = is_flash_c ? 0 : g_r9_sb_exc4;
         const int c_m24   = is_flash_c ? 0 : g_r6_sb_m24_tc;
         const int c_shr2  = is_flash_c ? 0 : g_r6_sh_relu2;
-        uint64_t ckey = (static_cast<uint64_t>(c_sbex4 & 1) << 34) |
+        uint64_t ckey = (static_cast<uint64_t>(c_sbex4 > 0) << 34) |
                         (static_cast<uint64_t>(c_sbsc4 & 1) << 33) |
                         (static_cast<uint64_t>(c_shr2 & 1) << 32) |
                         (static_cast<uint64_t>(c_m24 & 1) << 31) |
@@ -13547,331 +13555,83 @@ int choose_adaptive_mtp_depth(float p_ema, int max_k, bool is_spark, bool fast_p
     return best_k;
 }
 
+// Keep eager dispatch and graph keys in sync. Only a loaded tune file may
+// override the independent GDP, MoE and device-specific W2 tile selectors.
+static void apply_nano_decode(const NanoTuneParams& p) {
+    set_pca_swz_xgrp_override(p.pca_swz_xgrp);
+    set_mx8_sb_override(p.mx8_sb);
+    set_mx8_sb_sc4_override(p.sb_sc4);
+    set_mx8_sb_exc4_override(p.sb_exc4_override());
+    set_mx8_sb_m24_tc_override(p.sb_m24_tc);
+    set_lm_m5_tc_override(p.lm_m5_tc);
+    set_bf16_p12_up_override(p.p12_up);
+    set_dense_w2_sp_override(p.dense_w2_sp);
+    set_bf16_p12_override(p.bf16_p12);
+    g_r4_dense_w2_sp   = p.dense_w2_sp;
+    g_r4_mx8_sb        = p.mx8_sb;
+    g_r7_mx8_sb_sc4    = p.sb_sc4;
+    g_r9_sb_exc4       = p.sb_exc4_override();
+    g_r6_sh_relu2      = p.sh_relu2;
+    g_r6_sb_m24_tc     = p.sb_m24_tc;
+}
+
+static const NanoTuneParams& get_nano_tune(bool init_pro6000) {
+    static NanoTuneState tune(init_pro6000);
+    const auto update = tune.poll(init_pro6000);
+    const auto& p = tune.params;
+    if (update == NanoTuneUpdate::None) return p;
+    apply_nano_decode(p);
+    if (update == NanoTuneUpdate::DecodeOnly) return p;
+
+    set_moe_w2_qmma_ctg_override(p.w2_qmma_ctg);
+    set_gdp_wy_r2_override(p.gdp_tf32, p.gdp_overlap);
+    set_gdp_wy_scan_2vt_override(p.gdp_scan_2vt);
+    set_gdp_wy_scan_regs_override(p.gdp_scan_regs);
+    set_gdp_wy_scan_pipe_override(p.gdp_scan_pipe);
+    set_gdp_wy_macro_override(p.gdp_wy_macro);
+    set_gdp_inv3_override(p.gdp_inv3);
+    set_gdp_trim_tri_override(p.gdp_trim_tri);
+    set_moe_w1_pair_pref_override(p.w1_pair_pref);
+    set_moe_w1_npw_override(p.w1_npw);
+    set_moe_w1_ind_a_override(p.moe_w1_ind_a);
+    set_moe_pf_pingpong_override(p.moe_pf_pingpong);
+    set_moe_pf_cohort_rows_override(p.moe_pf_cr);
+    set_moe_pf_fast_glue_override(p.moe_pf_fast_glue);
+    set_moe_pf_r10_fast_override(p.moe_pf_r10_fast);
+    set_moe_w2_sx_override(p.w2_sx);
+    set_moe_w2_qmma_bn_override(p.w2_qmma_bn);
+    set_moe_w1_2x4_override(p.w1_2x4);
+    set_dsa_dense_fast_override(p.dsa_dense_fast);
+    set_dsa_target_surv_override(p.dsa_target_surv);
+    set_dsa_r9_fast_override(p.dsa_r9_fast);
+    g_r4_shared_t32_ta = p.shared_t32_ta;
+    g_r5_wide_defer    = p.wide_defer;
+    g_r8_wide_mx8      = p.wide_mx8;
+    g_r8_pf_prof       = p.prefill_profile;
+    std::printf("[tune] Reloaded %s: pca_k=%d temp=%.3f dmp=%.4f copy_min=%d copy_lo=%d cp_max=%d emp_cp=%d "
+                "cd=(%.2f,%.2f+%.2fB) ce=(%.3f,%.3f) r16=%.2f band=%d allow_k0=%d pf_chunk=%d tail=%d "
+                "prio=%d(w1h=%d,w2h=%d,rthr=%d) rep=%d w2l=%d w2s4=%d w2sx=%d w2bn=%d w1s2=%d w1gy=%d w1pp=%d w1npw=%d indA=%d w1_2x4=%d dsa_df=%d wmx8=%d pcasw=%d "
+                "mxsb=%d sc4=%d m24tc=%d m5tc=%d shr2=%d dw2sp=%d sh32=%d p12=%d p12up=%d wd=%d ctg=%d rbsw=%d "
+                "gdp=(%d,%d,2vt=%d,reg=%d,pipe=%d,mac=%d,inv3=%d,tri=%d) cg=(m=%d,mb=%d,pb=%d,k0=%.2f,k2=%.2f,k3=%.2f,s4=%.2f,mr=%d,log=%d) r9=(mp=%d,mch=%d,ex4=%d,pp=%d,cr=%d,fg=%d,ts=%d,dr9=%d) r10=(mpf=%d,cb=%d,ck=%d,cr=%d) pfprof=%d mstat=%d tr=%d\n",
+                tune.path, p.pca_k, p.draft_temp_scale, p.draft_min_p, p.nano_copy_min_len,
+                p.copy_floor_lo, p.nano_copy_max_k, p.use_emp_copy_acc, p.c_dense_lo, p.c_dense_hi,
+                p.c_dense_b, p.c_exp_lo, p.c_exp_hi, p.extra_r16, p.alloc_b58_band,
+                p.allow_k0, p.prefill_max_chunk, p.pf_tail_absorb, p.graph_node_prio, p.w1_prio_hi, p.w2_prio_hi, p.w1_prio_r_thr, p.mtp_cache_repair,
+                p.w2_lean128, p.w2_sc4, p.w2_sx, p.w2_qmma_bn, p.w1_sc2, p.w1_grid_y, p.w1_pair_pref, p.w1_npw, p.moe_w1_ind_a, p.w1_2x4, p.dsa_dense_fast, p.wide_mx8, p.pca_swz_xgrp,
+                p.mx8_sb, p.sb_sc4, p.sb_m24_tc, p.lm_m5_tc, p.sh_relu2, p.dense_w2_sp, p.shared_t32_ta, p.bf16_p12, p.p12_up, p.wide_defer, p.w2_qmma_ctg, p.use_rb_sw,
+                p.gdp_tf32, p.gdp_overlap, p.gdp_scan_2vt, p.gdp_scan_regs, p.gdp_scan_pipe, p.gdp_wy_macro, p.gdp_inv3, p.gdp_trim_tri,
+                p.conf_gate_mode, p.conf_k0_min_b, p.conf_per_b, p.conf_k0_thr, p.conf_k2_thr, p.conf_k3_thr, p.conf_k2_solo_b4, p.conf_max_r, p.conf_log_stats,
+                p.graph_main_prio, p.graph_moe_chain_hi, p.sb_exc4, p.moe_pf_pingpong, p.moe_pf_cr, p.moe_pf_fast_glue, p.dsa_target_surv, p.dsa_r9_fast,
+                p.moe_pf_r10_fast, p.copy_b58_mode, p.copy_b58_max_k, p.copy_b58_max_r,
+                p.prefill_profile, p.log_moe_stats, p.trace_r2_steps);
+    std::fflush(stdout);
+    return p;
+}
+
 // MoE-aware TensorFold Roofline Multi-Stream Depth Allocator:
 // Models shared dense weight pass + birthday-paradox 512-expert top-10 MoE unique-expert scaling
 // + batched MTP drafting cost to choose optimal heterogeneous per-lane depths k_b in 0..max_k
 // while staying inside the zero-dequant M <= 16 verify envelope!
-struct NanoTuneParams {
-    int    pca_k             = 2048;
-    float  draft_temp_scale  = 0.92f;
-    int    nano_copy_min_len = 6;    // R1 winning default (baked in for R2)
-    int    copy_floor_lo     = 1;    // -1 = legacy (B<=4 ? cap : 0), >=0 = min(cap, copy_floor_lo)
-    int    use_emp_copy_acc  = 1;    // 0 = fixed 0.62/0.76/0.84, 1 = smoothed empirical copy_len_acc/prop
-    double c_dense_lo        = 18.16;
-    double c_dense_hi        = 20.03;
-    double c_dense_b         = 0.0;
-    double c_exp_lo          = 0.260;
-    double c_exp_hi          = 0.247;
-    double extra_r16         = 1.2;
-    double r_base_lo         = 0.85;
-    double r_base_hi         = 0.78;
-    double r_extra_lo        = 0.60;
-    double r_extra_hi        = 0.58;
-    double pca_base          = 0.16;
-    double pca_rerank_2k     = 0.065;
-    double pca_rerank_4k     = 0.125;
-    int    alloc_b58_band    = 0;    // 1 = balanced {0,1}/{1,2}/{2,3} candidate sweep using sw_ema[d]
-    int    allow_k0          = 0;    // R1 winning default (baked in for R2)
-    int    force_k0          = 0;
-    int    prefill_max_chunk = 8192; // 0 = weights_.rt.max_batch_tokens
-    // Round 2 hot-reloadable A/B switches:
-    int    graph_node_prio   = 1;    // R2 winner: 1=MoE low/main high (0=flags 0, 2=MoE high/main low)
-    int    mtp_cache_repair  = 0;    // R2 no-go (default 0): 1=rebuild committed MTP KV from j=min(g,1)..c-1
-    int    log_moe_stats     = 0;    // 1=log real U, cnt<=4%, W2 live-row density every 64 steps
-    int    w2_lean128        = 1;    // R2 winner: 1=new lean128 W2 decode kernel, 0=legacy cur
-    int    w2_qmma_ctg       = 1;    // R2 winner: 1=new QMMA W2 contiguous n_live==128 fast path
-    int    gdp_tf32          = 1;    // R2 winner: 1=new GDP TF32 hoist (0 spills)
-    int    gdp_overlap       = 0;    // R2 reverted (-25% live prefill; retained as no-op tune key)
-    int    trace_r2_steps    = 0;    // >0: capture B=1 d=0 offline trace to /tmp/nc_r2_trace.bin
-    // Round 3 hot-reloadable winners / A/B switches:
-    float  draft_min_p       = -1.0f; // <0 = legacy min(params.min_p, 0.002); >=0 = explicit draft min_p
-    int    w1_sc2            = 1;     // R3: 1=2-bit packed uint64_t W1 scales, 0=raw 24B
-    int    w1_grid_y         = 24;    // R7/R8 winner synced to live default (was 16)
-    int    w2_sc4            = 1;     // R3: 1=4-bit contiguous W2 scales, 0=raw W2StripeK32.scale
-    int    gdp_scan_2vt      = 1;     // R3: 1=512T 2-V-tile shared-B GDP WY scan, 0=256T 8w
-    int    pf_tail_absorb    = 2048;  // R3 winner baked in: absorb final cold-prefill tail <= N tokens
-    // Round 4 hot-reloadable winners / A/B switches:
-    int    w1_pair_pref      = 1;     // R4: 0=base, 1=pair+pref_L2, 2=pref_L2, 3=pair
-    int    pca_swz_xgrp      = 1;     // R4: 0=base, 1=swz+xgrp, 2=swz_only
-    int    mx8_sb            = 1;     // R4: 0=raw MXFP8, 1=Stage B SbTileK128 (K=3072)
-    int    dense_w2_sp       = 1;     // R4: 0=raw, 1=reduction-preserving sparse dense_w2 (T<=4)
-    int    shared_t32_ta     = 1;     // R4: 1=Track A BF16xMXFP8 up to T<=32 (TV=0 fix), 0=legacy T>16 Track B
-    int    gdp_scan_regs     = 0;     // R4 reverted default (live A/B: 94 regs -1.84% prefill GM); opt-in via cfg/env
-    // Round 5 hot-reloadable winners / A/B switches:
-    int    w2_sx             = 1;     // R5: 1=SMEM-staged inter_in in W2 lean128 (+T=1), 0=global __ldg
-    int    bf16_p12          = 2;     // R5: 0=raw BF16, 1=12-bit SoA sep, 2=12-bit SoA fused gate+down
-    int    wide_defer        = 1;     // R5: 1=defer mixer wide-residual write in prefill (-16 ms/8K)
-    // Round 6 hot-reloadable winners / A/B switches:
-    int    w1_npw            = 2;     // R6: 1=legacy 1n/warp, 2=2 neurons/warp (64 regs, 4 CTAs/SM)
-    int    sb_m24_tc         = 1;     // R6: 1=lane-native TC for M=2..4, 0=scalar
-    int    lm_m5_tc          = 1;     // R6: 1=TC for M=5 F32 (eliminates cliff), 0=scalar
-    int    sh_relu2          = 1;     // R6: 1=fused clamped_relu2 into shared/dense w1 (M<=32)
-    int    p12_up            = 1;     // R6: 1=bf16_p12 on routed_up_proj (3072x768), 0=raw BF16
-    int    gdp_scan_pipe     = 1;     // R6: 1=cp.async pipelined GDP WY scan (89,856 B, 76 regs)
-    int    gdp_wy_macro      = 0;     // R6: 0=env/default (8), >0=macro_chunks override
-    int    moe_w1_ind_a      = 1;     // R6: 1=indirect A gather in QMMA W1 (skip gather kernel)
-    int    nano_copy_max_k   = 3;     // R6: max copy-draft depth at B=1, cur_pos+k+2<=2048 (3..6)
-    // Round 7 hot-reloadable winners / A/B switches:
-    int    w1_prio_hi        = 0;     // R7: 0=W1 low prio (0, matches R5), 1=W1 high prio (-5)
-    int    w2_prio_hi        = 0;     // R7: 0=W2 low prio (0, matches R5), 1=W2 high prio (-5)
-    int    sb_sc4            = 1;     // R7: 1=s_sc[32][96]+sc4+!any_fb uniform loop, 0=legacy n_fb loop
-    int    w2_qmma_bn        = 128;   // R7: QMMA prefill W2 tile N (128 default on SM121, 64 legacy)
-    int    use_rb_sw         = 0;     // R7: 1=use exact w_j-D_j & empirical cond ratio for MTP depth EMA
-    // Round 8 hot-reloadable winners / A/B switches:
-    int    w1_prio_r_thr     = 15;    // R8: >0 => w1_prio_hi=1 when total_rows >= w1_prio_r_thr (10-seed verified @ C=8)
-    int    w1_2x4            = 1;     // R8: 1=QMMA prefill W1 2x4_int on BM=96, 0=legacy 1x8
-    int    dsa_dense_fast    = 1;     // R8: 1=dense+3-pass reg radix DSA (H=4, <=12K), 0=compact+certify
-    int    wide_mx8          = 0;     // R8: neutral live (-0.01% GM); keep opt-in 0 default
-    int    prefill_profile   = 0;     // R8: 1=enable [pf-prof] breakdown live (0 restarts)
-    int    conf_gate_mode    = 2;     // R8/R9 live winner promoted: 2=per-B entropy gate (TV=0!)
-    int    conf_k0_min_b     = 99;    // R8: min concurrency B allowing K=0 (99=disabled; d=0 is sunk cost!)
-    float  conf_k0_thr       = 1.45f; // R8: entropy > thr (mode 2) or p_max < thr (mode 1) => K=0
-    float  conf_k2_thr       = 0.85f; // R8: entropy <= thr (mode 2) or p_max >= thr (mode 1) => K>=2
-    float  conf_k3_thr       = 0.35f; // R8: entropy <= thr (mode 2) or p_max >= thr (mode 1) => K=3
-    int    conf_per_b        = 1;     // R8/R9 live winner promoted: 1=per-B entropy thresholds
-    float  conf_k2_b1        = 0.55f;
-    float  conf_k3_b1        = 0.20f;
-    float  conf_k2_b2        = 0.40f;
-    float  conf_k3_b2        = 0.10f;
-    float  conf_k2_b4        = 0.20f;
-    float  conf_k3_b4        = -1.0f;
-    float  conf_k2_b8        = -1.0f;
-    float  conf_k3_b8        = -1.0f;
-    int    conf_max_r        = 16;    // R8: max packed verify rows when confidence gating redistributes rows
-    int    conf_log_stats    = 0;     // R8: 1=append per-step d=0 confidence stats to /tmp/nc_r8_conf.tsv
-    // Round 9 hot-reloadable controls:
-    int    graph_main_prio   = 0;     // R9 (Opus #2): 0=legacy(-5), -4..-1=3-level main prio (W1=-5, main, W2=0)
-    int    graph_moe_chain_hi = 0;    // R9 (Opus #2): 1=promote dedup/router/topk to -5 with W1
-    float  conf_k2_solo_b4   = 0.10f; // R9 (Astra #2): mode=4 singleton d=1 wave entropy bar at B=4..6
-    float  conf_k3_solo_b2   = -1.0f; // R9 (Astra #2): mode=4 singleton d=2 wave entropy bar at B=2..3 (<0 => same as k3_b2)
-    int    sb_exc4           = 1;     // R9/R10 live winner promoted (Astra #1): 1=s_exc4+s_sc4_t (-0.059 ms, t=-3.39)
-    int    moe_pf_pingpong   = 0;     // R9 (Opus #4b): 1=two-stream W1/W2 ping-pong prefill cohorts
-    int    moe_pf_cr         = 0;     // R9 (Opus #4b): >0 overrides prefill MoE cohort rows (e.g. 1792, 1920)
-    int    moe_pf_fast_glue  = 1;     // R9 (Opus #4a): 1=48-block bucket + vec8 combine (-10.9 ms/8K)
-    int    dsa_target_surv   = 5120;  // R9 (Opus #5): pilot target survivors (default 5120; test 3584)
-    int    dsa_r9_fast       = 1;     // R9: 1=512t dense radix + 512t certify_reg (-8..-10 ms/8K)
-    int    gdp_inv3          = 1;     // R9 (Astra #5): 1=3-col interleaved triangular inv (-1.7 ms/8K)
-    // Round 10 hot-reloadable controls:
-    int    gdp_trim_tri      = 1;     // R10 (Opus #5/Astra Bet 3): 1=skip upper-tri zeros in wy_prep (82 regs, 0 diffs)
-    int    moe_pf_r10_fast   = 1;     // R10 (Astra Bet 5 + W2 fast128 + gy48 + A L2::256): -37 ms/8K est
-    int    copy_b58_mode     = 0;     // R10 (Opus #1): 0=off, 1=B=5..8 copy-only growth, 2=B=7..8 only
-    int    copy_b58_max_k    = 3;     // R10 (Opus #1): max copy depth for copy_b58_mode (2..6)
-    int    copy_b58_max_r    = 20;    // R10 (Opus #1): max packed R with copy-only growth (16..24)
-};
-
-static NanoTuneParams& get_nano_tune(bool force_check = false) {
-    static NanoTuneParams p = []() {
-        NanoTuneParams d{};
-        if (const char* e = std::getenv("NC_PCA_K")) {
-            d.pca_k = (std::atoi(e) <= 2048) ? 2048 : 4096;
-        }
-        if (const char* e = std::getenv("NC_DRAFT_TEMP_SCALE")) {
-            d.draft_temp_scale = static_cast<float>(std::atof(e));
-        }
-        if (const char* e = std::getenv("NC_STOCH_COPY_MIN_LEN")) {
-            d.nano_copy_min_len = std::max(3, std::atoi(e));
-        }
-        if (const char* e = std::getenv("NC_ALLOW_K0")) {
-            d.allow_k0 = (std::atoi(e) != 0) ? 1 : 0;
-        }
-        if (const char* e = std::getenv("NC_FORCE_K0")) {
-            d.force_k0 = (std::atoi(e) != 0) ? 1 : 0;
-        }
-        if (const char* e = std::getenv("NC_ALLOC_R_BASE")) {
-            double v = std::atof(e);
-            if (v > 0.0) { d.r_base_lo = v; d.r_base_hi = v; }
-        }
-        if (const char* e = std::getenv("NC_ALLOC_R_EXTRA")) {
-            double v = std::atof(e);
-            if (v > 0.0) { d.r_extra_lo = v; d.r_extra_hi = v; }
-        }
-        return d;
-    }();
-    static const char* tune_path = std::getenv("NC_TUNE_FILE");
-    static int64_t check_tick = 0;
-    static time_t last_mtime = 0;
-    static long   last_mtim_nsec = 0;
-    if (tune_path && tune_path[0] != '\0' && (force_check || ((check_tick++ & 15) == 0))) {
-        struct stat st{};
-        if (stat(tune_path, &st) == 0) {
-            if (st.st_mtime != last_mtime || st.st_mtim.tv_nsec != last_mtim_nsec) {
-                last_mtime = st.st_mtime;
-                last_mtim_nsec = st.st_mtim.tv_nsec;
-                std::ifstream f(tune_path);
-                std::string line;
-                while (std::getline(f, line)) {
-                    size_t eq = line.find('=');
-                    if (eq == std::string::npos || line.empty() || line[0] == '#') continue;
-                    std::string k = line.substr(0, eq);
-                    std::string v = line.substr(eq + 1);
-                    auto trim = [](std::string& s) {
-                        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
-                        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.pop_back();
-                    };
-                    trim(k); trim(v);
-                    if (k == "pca_k") {
-                        int kv = std::atoi(v.c_str());
-                        p.pca_k = (kv <= 1024) ? 1024 : ((kv <= 2048) ? 2048 : 4096);
-                    }
-                    else if (k == "draft_temp_scale") p.draft_temp_scale = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "nano_copy_min_len") p.nano_copy_min_len = std::max(3, std::atoi(v.c_str()));
-                    else if (k == "copy_floor_lo")     p.copy_floor_lo = std::atoi(v.c_str());
-                    else if (k == "use_emp_copy_acc")  p.use_emp_copy_acc = std::atoi(v.c_str());
-                    else if (k == "c_dense_lo")        p.c_dense_lo = std::atof(v.c_str());
-                    else if (k == "c_dense_hi")        p.c_dense_hi = std::atof(v.c_str());
-                    else if (k == "c_dense_b")         p.c_dense_b = std::atof(v.c_str());
-                    else if (k == "c_exp_lo")          p.c_exp_lo = std::atof(v.c_str());
-                    else if (k == "c_exp_hi")          p.c_exp_hi = std::atof(v.c_str());
-                    else if (k == "extra_r16")         p.extra_r16 = std::atof(v.c_str());
-                    else if (k == "r_base_lo")         p.r_base_lo = std::atof(v.c_str());
-                    else if (k == "r_base_hi")         p.r_base_hi = std::atof(v.c_str());
-                    else if (k == "r_extra_lo")        p.r_extra_lo = std::atof(v.c_str());
-                    else if (k == "r_extra_hi")        p.r_extra_hi = std::atof(v.c_str());
-                    else if (k == "pca_base")          p.pca_base = std::atof(v.c_str());
-                    else if (k == "pca_rerank_2k")     p.pca_rerank_2k = std::atof(v.c_str());
-                    else if (k == "pca_rerank_4k")     p.pca_rerank_4k = std::atof(v.c_str());
-                    else if (k == "alloc_b58_band")    p.alloc_b58_band = std::atoi(v.c_str());
-                    else if (k == "allow_k0")          p.allow_k0 = std::atoi(v.c_str());
-                    else if (k == "force_k0")          p.force_k0 = std::atoi(v.c_str());
-                    else if (k == "prefill_max_chunk") p.prefill_max_chunk = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "graph_node_prio")   p.graph_node_prio = std::max(0, std::min(2, std::atoi(v.c_str())));
-                    else if (k == "mtp_cache_repair")  p.mtp_cache_repair = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "log_moe_stats")     p.log_moe_stats = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w2_lean128")        p.w2_lean128 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w2_qmma_ctg")       p.w2_qmma_ctg = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_tf32")          p.gdp_tf32 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_overlap")       p.gdp_overlap = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "trace_r2_steps")    p.trace_r2_steps = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "draft_min_p")       p.draft_min_p = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "w1_sc2")            p.w1_sc2 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w1_grid_y")         p.w1_grid_y = std::max(0, std::min(255, std::atoi(v.c_str())));
-                    else if (k == "w2_sc4")            p.w2_sc4 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_scan_2vt")      p.gdp_scan_2vt = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "pf_tail_absorb")    p.pf_tail_absorb = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "w1_pair_pref")      p.w1_pair_pref = std::max(0, std::min(3, std::atoi(v.c_str())));
-                    else if (k == "pca_swz_xgrp")      p.pca_swz_xgrp = std::max(0, std::min(2, std::atoi(v.c_str())));
-                    else if (k == "mx8_sb")            p.mx8_sb = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "dense_w2_sp")       p.dense_w2_sp = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "shared_t32_ta")     p.shared_t32_ta = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_scan_regs")     p.gdp_scan_regs = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w2_sx")             p.w2_sx = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "bf16_p12")          p.bf16_p12 = std::max(0, std::min(2, std::atoi(v.c_str())));
-                    else if (k == "wide_defer")        p.wide_defer = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w1_npw")            p.w1_npw = (std::atoi(v.c_str()) == 2) ? 2 : 1;
-                    else if (k == "sb_m24_tc")         p.sb_m24_tc = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "lm_m5_tc")          p.lm_m5_tc = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "sh_relu2")          p.sh_relu2 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "p12_up")            p.p12_up = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_scan_pipe")     p.gdp_scan_pipe = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_wy_macro")      p.gdp_wy_macro = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "moe_w1_ind_a")      p.moe_w1_ind_a = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "nano_copy_max_k")   p.nano_copy_max_k = std::max(3, std::min(6, std::atoi(v.c_str())));
-                    else if (k == "w1_prio_hi")        p.w1_prio_hi = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w2_prio_hi")        p.w2_prio_hi = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "sb_sc4")            p.sb_sc4 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w2_qmma_bn")        p.w2_qmma_bn = (std::atoi(v.c_str()) == 64) ? 64 : 128;
-                    else if (k == "use_rb_sw")         p.use_rb_sw = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "w1_prio_r_thr")     p.w1_prio_r_thr = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "w1_2x4")            p.w1_2x4 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "dsa_dense_fast")    p.dsa_dense_fast = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "wide_mx8")          p.wide_mx8 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "prefill_profile")   p.prefill_profile = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "conf_gate_mode")    p.conf_gate_mode = std::max(0, std::min(4, std::atoi(v.c_str())));
-                    else if (k == "conf_k0_min_b")     p.conf_k0_min_b = std::max(1, std::atoi(v.c_str()));
-                    else if (k == "conf_k0_thr")       p.conf_k0_thr = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k2_thr")       p.conf_k2_thr = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_thr")       p.conf_k3_thr = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_per_b")        p.conf_per_b = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "conf_k2_b1")        p.conf_k2_b1 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_b1")        p.conf_k3_b1 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k2_b2")        p.conf_k2_b2 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_b2")        p.conf_k3_b2 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k2_b4")        p.conf_k2_b4 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_b4")        p.conf_k3_b4 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k2_b8")        p.conf_k2_b8 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_b8")        p.conf_k3_b8 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_max_r")        p.conf_max_r = std::max(8, std::min(32, std::atoi(v.c_str())));
-                    else if (k == "conf_log_stats")    p.conf_log_stats = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "graph_main_prio")   p.graph_main_prio = std::max(-5, std::min(0, std::atoi(v.c_str())));
-                    else if (k == "graph_moe_chain_hi") p.graph_moe_chain_hi = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "conf_k2_solo_b4")   p.conf_k2_solo_b4 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "conf_k3_solo_b2")   p.conf_k3_solo_b2 = static_cast<float>(std::atof(v.c_str()));
-                    else if (k == "sb_exc4")           p.sb_exc4 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "moe_pf_pingpong")   p.moe_pf_pingpong = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "moe_pf_cr")         p.moe_pf_cr = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "moe_pf_fast_glue")  p.moe_pf_fast_glue = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "dsa_target_surv")   p.dsa_target_surv = std::max(0, std::atoi(v.c_str()));
-                    else if (k == "dsa_r9_fast")       p.dsa_r9_fast = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_inv3")          p.gdp_inv3 = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "gdp_trim_tri")      p.gdp_trim_tri = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "moe_pf_r10_fast")   p.moe_pf_r10_fast = (std::atoi(v.c_str()) != 0) ? 1 : 0;
-                    else if (k == "copy_b58_mode")     p.copy_b58_mode = std::max(0, std::min(2, std::atoi(v.c_str())));
-                    else if (k == "copy_b58_max_k")    p.copy_b58_max_k = std::max(1, std::min(6, std::atoi(v.c_str())));
-                    else if (k == "copy_b58_max_r")    p.copy_b58_max_r = std::max(16, std::min(24, std::atoi(v.c_str())));
-                }
-                set_moe_w2_qmma_ctg_override(p.w2_qmma_ctg);
-                set_gdp_wy_r2_override(p.gdp_tf32, p.gdp_overlap);
-                set_gdp_wy_scan_2vt_override(p.gdp_scan_2vt);
-                set_gdp_wy_scan_regs_override(p.gdp_scan_regs);
-                set_gdp_wy_scan_pipe_override(p.gdp_scan_pipe);
-                set_gdp_wy_macro_override(p.gdp_wy_macro);
-                set_gdp_inv3_override(p.gdp_inv3);
-                set_gdp_trim_tri_override(p.gdp_trim_tri);
-                set_moe_w1_pair_pref_override(p.w1_pair_pref);
-                set_moe_w1_npw_override(p.w1_npw);
-                set_moe_w1_ind_a_override(p.moe_w1_ind_a);
-                set_moe_pf_pingpong_override(p.moe_pf_pingpong);
-                set_moe_pf_cohort_rows_override(p.moe_pf_cr);
-                set_moe_pf_fast_glue_override(p.moe_pf_fast_glue);
-                set_moe_pf_r10_fast_override(p.moe_pf_r10_fast);
-                set_pca_swz_xgrp_override(p.pca_swz_xgrp);
-                set_mx8_sb_override(p.mx8_sb);
-                set_mx8_sb_sc4_override(p.sb_sc4);
-                set_mx8_sb_exc4_override(p.sb_exc4);
-                set_mx8_sb_m24_tc_override(p.sb_m24_tc);
-                set_lm_m5_tc_override(p.lm_m5_tc);
-                set_bf16_p12_up_override(p.p12_up);
-                set_dense_w2_sp_override(p.dense_w2_sp);
-                set_moe_w2_sx_override(p.w2_sx);
-                set_moe_w2_qmma_bn_override(p.w2_qmma_bn);
-                set_moe_w1_2x4_override(p.w1_2x4);
-                set_dsa_dense_fast_override(p.dsa_dense_fast);
-                set_dsa_target_surv_override(p.dsa_target_surv);
-                set_dsa_r9_fast_override(p.dsa_r9_fast);
-                set_bf16_p12_override(p.bf16_p12);
-                g_r4_shared_t32_ta = p.shared_t32_ta;
-                g_r4_dense_w2_sp   = p.dense_w2_sp;
-                g_r4_mx8_sb        = p.mx8_sb;
-                g_r7_mx8_sb_sc4    = p.sb_sc4;
-                g_r9_sb_exc4       = p.sb_exc4;
-                g_r5_wide_defer    = p.wide_defer;
-                g_r6_sh_relu2      = p.sh_relu2;
-                g_r6_sb_m24_tc     = p.sb_m24_tc;
-                g_r8_wide_mx8      = p.wide_mx8;
-                g_r8_pf_prof       = p.prefill_profile;
-                std::printf("[tune] Reloaded %s: pca_k=%d temp=%.3f dmp=%.4f copy_min=%d copy_lo=%d cp_max=%d emp_cp=%d "
-                            "cd=(%.2f,%.2f+%.2fB) ce=(%.3f,%.3f) r16=%.2f band=%d allow_k0=%d pf_chunk=%d tail=%d "
-                            "prio=%d(w1h=%d,w2h=%d,rthr=%d) rep=%d w2l=%d w2s4=%d w2sx=%d w2bn=%d w1s2=%d w1gy=%d w1pp=%d w1npw=%d indA=%d w1_2x4=%d dsa_df=%d wmx8=%d pcasw=%d "
-                            "mxsb=%d sc4=%d m24tc=%d m5tc=%d shr2=%d dw2sp=%d sh32=%d p12=%d p12up=%d wd=%d ctg=%d rbsw=%d "
-                            "gdp=(%d,%d,2vt=%d,reg=%d,pipe=%d,mac=%d,inv3=%d,tri=%d) cg=(m=%d,mb=%d,pb=%d,k0=%.2f,k2=%.2f,k3=%.2f,s4=%.2f,mr=%d,log=%d) r9=(mp=%d,mch=%d,ex4=%d,pp=%d,cr=%d,fg=%d,ts=%d,dr9=%d) r10=(mpf=%d,cb=%d,ck=%d,cr=%d) pfprof=%d mstat=%d tr=%d\n",
-                            tune_path, p.pca_k, p.draft_temp_scale, p.draft_min_p, p.nano_copy_min_len,
-                            p.copy_floor_lo, p.nano_copy_max_k, p.use_emp_copy_acc, p.c_dense_lo, p.c_dense_hi,
-                            p.c_dense_b, p.c_exp_lo, p.c_exp_hi, p.extra_r16, p.alloc_b58_band,
-                            p.allow_k0, p.prefill_max_chunk, p.pf_tail_absorb, p.graph_node_prio, p.w1_prio_hi, p.w2_prio_hi, p.w1_prio_r_thr, p.mtp_cache_repair,
-                            p.w2_lean128, p.w2_sc4, p.w2_sx, p.w2_qmma_bn, p.w1_sc2, p.w1_grid_y, p.w1_pair_pref, p.w1_npw, p.moe_w1_ind_a, p.w1_2x4, p.dsa_dense_fast, p.wide_mx8, p.pca_swz_xgrp,
-                            p.mx8_sb, p.sb_sc4, p.sb_m24_tc, p.lm_m5_tc, p.sh_relu2, p.dense_w2_sp, p.shared_t32_ta, p.bf16_p12, p.p12_up, p.wide_defer, p.w2_qmma_ctg, p.use_rb_sw,
-                            p.gdp_tf32, p.gdp_overlap, p.gdp_scan_2vt, p.gdp_scan_regs, p.gdp_scan_pipe, p.gdp_wy_macro, p.gdp_inv3, p.gdp_trim_tri,
-                            p.conf_gate_mode, p.conf_k0_min_b, p.conf_per_b, p.conf_k0_thr, p.conf_k2_thr, p.conf_k3_thr, p.conf_k2_solo_b4, p.conf_max_r, p.conf_log_stats,
-                            p.graph_main_prio, p.graph_moe_chain_hi, p.sb_exc4, p.moe_pf_pingpong, p.moe_pf_cr, p.moe_pf_fast_glue, p.dsa_target_surv, p.dsa_r9_fast,
-                            p.moe_pf_r10_fast, p.copy_b58_mode, p.copy_b58_max_k, p.copy_b58_max_r,
-                            p.prefill_profile, p.log_moe_stats, p.trace_r2_steps);
-                std::fflush(stdout);
-            }
-        }
-    }
-    return p;
-}
-
 struct LaneDepthInput {
     float p_ema       = 0.55f;
     float sw_ema[DRAFT_PROP_STRIDE] = {0.54f, 0.30f, 0.17f, 0.10f, 0.06f, 0.04f}; // exact per-depth survival s_w[1..6]
@@ -13943,7 +13703,7 @@ void allocate_multi_stream_depths_v3(
         const char* e = std::getenv("NC_PARTIAL_SPEC_MAX_B");
         return e ? std::max(1, std::min(32, std::atoi(e))) : 28;
     }();
-    const NanoTuneParams& nt = get_nano_tune(false);
+    const NanoTuneParams& nt = get_nano_tune();
     const bool eff_allow_k0 = is_flash_tp ? env_allow_k0 : (nt.allow_k0 != 0);
     const bool eff_force_k0 = is_flash_tp ? env_force_k0 : (nt.force_k0 != 0);
     // Round 9 W1A: Mandatory-row-first scheduling for C = 17..32 within R <= 32!
@@ -16368,7 +16128,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
             const bool use_cursor_now = (cnt_decoding > 0) && env_prefill_cursor;
             const bool is_nano_pf = weights_.cfg.is_nano();
-            const NanoTuneParams& nt_pf = get_nano_tune(false);
+            const NanoTuneParams& nt_pf = get_nano_tune();
             // Round 34: Isolate Nano-95B prefill_max_chunk (8192) & pf_tail_absorb from Flash-422B (MAX_BATCH=16384)!
             static const int env_flash_pf_chunk = []() {
                 const char* e = std::getenv("NC_PREFILL_MAX_CHUNK");
@@ -16748,7 +16508,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const char* e = std::getenv("NC_USE_PCA_DRAFT");
             return e ? (std::atoi(e) != 0) : true;
         }();
-        const NanoTuneParams& nt = get_nano_tune(false);
+        const NanoTuneParams& nt = get_nano_tune();
         const int env_pca_k = is_flash_tp_srv
             ? []() { const char* e = std::getenv("NC_PCA_K"); int k = e ? std::atoi(e) : 4096; return (k <= 2048) ? 2048 : 4096; }()
             : nt.pca_k;
@@ -16890,7 +16650,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
             const bool nano_long_cp = (!is_flash_tp_srv && env_hier_copy &&
                                        ((B == 1 && nt.nano_copy_max_k > max_mtp_k &&
-                                         st.cur_pos + nt.nano_copy_max_k + 2 <= 2048) ||
+                                         nc::nano_long_copy_fits(nt.pro6000, st.cur_pos, nt.nano_copy_max_k,
+                                                                 weights_.cfg.dsa_topk, st.max_seq_len)) ||
                                         (nt.copy_b58_mode != 0 && B >= 5 && B <= 8 &&
                                          nt.copy_b58_max_k > max_mtp_k &&
                                          st.cur_pos + nt.copy_b58_max_k + 2 <= st.max_seq_len)));
@@ -17159,9 +16920,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
         const bool r8_force_k1 = (r8_is_ent_mode && B < nt.conf_k0_min_b &&
                                   r8_eff_k2 < 0.0f && r8_eff_k3 < 0.0f);
-        const int r8_max_cap = r8_force_k1 ? 1
-                             : ((r8_is_ent_mode && r8_eff_k2 < 0.0f && r8_eff_k3 < 0.0f) ? 1
-                                : ((r8_is_ent_mode && r8_eff_k3 < 0.0f) ? 2 : 3));
+        const int r8_max_cap = nc::nano_conf_cap(max_mtp_k, r8_is_ent_mode, r8_eff_k2, r8_eff_k3);
         const bool r8_conf_active = (!is_flash_tp_srv && nt.conf_gate_mode != 0 && can_use_pca &&
                                      !any_tool_header_step && max_mtp_k >= 1);
         const bool r8_expand_mode = (nt.conf_gate_mode == 1 || nt.conf_gate_mode == 2 || nt.conf_gate_mode == 4);
@@ -18024,8 +17783,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     const int md_p12up = is_flash_tp_srv ? 0 : nt.p12_up;
                     const int md_m5tc  = is_flash_tp_srv ? 0 : nt.lm_m5_tc;
                     const int md_m24tc = is_flash_tp_srv ? 0 : nt.sb_m24_tc;
-                    const int md_sbex4 = is_flash_tp_srv ? 0 : nt.sb_exc4;
-                    uint64_t mkey = (static_cast<uint64_t>(md_sbex4 & 1) << 53) |
+                    const int md_sbex4 = is_flash_tp_srv ? 0 : nt.sb_exc4_override();
+                    uint64_t mkey = (static_cast<uint64_t>(md_sbex4 > 0) << 53) |
                                     (static_cast<uint64_t>(want_r8_conf_stats ? 1 : 0) << 52) |
                                     (static_cast<uint64_t>(md_p12 & 3) << 50) |
                                     (static_cast<uint64_t>(md_w2sx & 1) << 49) |
@@ -18108,7 +17867,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             set_pca_swz_xgrp_override(nt.pca_swz_xgrp);
                             set_mx8_sb_override(nt.mx8_sb);
                             set_mx8_sb_sc4_override(nt.sb_sc4);
-                            set_mx8_sb_exc4_override(nt.sb_exc4);
+                            set_mx8_sb_exc4_override(nt.sb_exc4_override());
                             set_mx8_sb_m24_tc_override(nt.sb_m24_tc);
                             set_lm_m5_tc_override(nt.lm_m5_tc);
                             set_bf16_p12_up_override(nt.p12_up);
@@ -18223,7 +17982,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                 bool wk = r8_is_ent_mode ? (m > nt.conf_k0_thr) : (m < nt.conf_k0_thr);
                                 bool g2 = r8_is_ent_mode ? (m <= r8_eff_k2) : (m >= r8_eff_k2);
                                 bool g3 = r8_is_ent_mode ? (m <= r8_eff_k3) : (m >= r8_eff_k3);
-                                int kh = std::min(3, r8_kv_cap[b]);
+                                const int kh = std::min(r8_max_cap, r8_kv_cap[b]);
                                 if (B >= nt.conf_k0_min_b && wk) want[b] = 0;
                                 else if (g3 && kh >= 3)          want[b] = 3;
                                 else if (g2 && kh >= 2)          want[b] = 2;
@@ -18521,7 +18280,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             const int cur_p12up = is_flash_tp_srv ? 0 : nt.p12_up;
             const int cur_m5tc  = is_flash_tp_srv ? 0 : nt.lm_m5_tc;
             const int cur_m24tc = is_flash_tp_srv ? 0 : nt.sb_m24_tc;
-            const int cur_sbex4 = is_flash_tp_srv ? 0 : nt.sb_exc4;
+            const int cur_sbex4 = is_flash_tp_srv ? 0 : nt.sb_exc4_override();
             const int cur_mprio = is_flash_tp_srv ? 0 : nt.graph_main_prio;
             const int cur_mc_hi = is_flash_tp_srv ? 0 : nt.graph_moe_chain_hi;
             uint64_t ekey = (static_cast<uint64_t>(cur_mc_hi & 1) << 62) |
@@ -18531,7 +18290,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             (static_cast<uint64_t>(cur_w1gy & 0xFF) << 48) |
                             (static_cast<uint64_t>(cur_w1s2 & 1) << 44) |
                             (static_cast<uint64_t>(cur_w2s4 & 1) << 43) |
-                            (static_cast<uint64_t>(cur_sbex4 & 1) << 42) |
+                            (static_cast<uint64_t>(cur_sbex4 > 0) << 42) |
                             (static_cast<uint64_t>(cur_prio & 3) << 40) |
                             (static_cast<uint64_t>(cur_w2l & 1) << 39) |
                             (static_cast<uint64_t>(want_moe_stats ? 1 : 0) << 38) |
@@ -18607,7 +18366,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     set_moe_w1_npw_override(nt.w1_npw);
                     set_mx8_sb_override(nt.mx8_sb);
                     set_mx8_sb_sc4_override(nt.sb_sc4);
-                    set_mx8_sb_exc4_override(nt.sb_exc4);
+                    set_mx8_sb_exc4_override(nt.sb_exc4_override());
                     set_mx8_sb_m24_tc_override(nt.sb_m24_tc);
                     set_lm_m5_tc_override(nt.lm_m5_tc);
                     set_bf16_p12_up_override(nt.p12_up);

@@ -2733,7 +2733,7 @@ __device__ __forceinline__ void dec32_u8_sb(uint4 lo, uint2 hi, uint32_t sg, uin
 static int g_mx8_sb_ovr = -1;
 static int g_mx8_sb_ln_ovr = -1;
 static int g_mx8_sb_sc4_ovr = -1;
-static int g_mx8_sb_exc4_ovr = 0; // R9 (Astra #1): 0=legacy s_exc (default), 1=s_exc4[24][32][4]+s_sc4[24][32]
+static int g_mx8_sb_exc4_ovr = -1; // -1=env, 0=legacy s_exc, 1=s_exc4+sc4_t
 static int g_mx8_sb_m24_tc_ovr = -1;
 static int g_lm_m5_tc_ovr = -1;
 static int g_bf16_p12_up_ovr = -1;
@@ -2770,7 +2770,7 @@ inline bool use_mx8_sb_sc4() {
     return v;
 }
 inline bool use_mx8_sb_exc4() {
-    if (g_mx8_sb_exc4_ovr != 0) return true;
+    if (g_mx8_sb_exc4_ovr >= 0) return g_mx8_sb_exc4_ovr != 0;
     static const bool v = []() {
         const char* e = std::getenv("NC_MX8_SB_EXC4");
         return e ? (std::atoi(e) != 0) : false;
@@ -6508,7 +6508,7 @@ void launch_linear_f32_out(
 void set_mx8_sb_override(int mode) { g_mx8_sb_ovr = mode; }
 void set_mx8_sb_ln_override(int mode) { g_mx8_sb_ln_ovr = mode; }
 void set_mx8_sb_sc4_override(int mode) { g_mx8_sb_sc4_ovr = mode; }
-void set_mx8_sb_exc4_override(int mode) { g_mx8_sb_exc4_ovr = (mode != 0) ? 1 : 0; }
+void set_mx8_sb_exc4_override(int mode) { g_mx8_sb_exc4_ovr = mode; }
 void set_mx8_sb_m24_tc_override(int mode) { g_mx8_sb_m24_tc_ovr = mode; }
 void set_lm_m5_tc_override(int mode) { g_lm_m5_tc_ovr = mode; }
 void set_bf16_p12_up_override(int mode) { g_bf16_p12_up_ovr = mode; }

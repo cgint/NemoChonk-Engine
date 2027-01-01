@@ -1305,7 +1305,7 @@ void set_dsa_target_surv_override(int surv);      // 0=default(5120), >0=overrid
 void set_dsa_r9_fast_override(int mode);          // -1=default(1=512t dense radix + 512t certify_reg), 0=legacy
 void set_gdp_inv3_override(int mode);             // -1=default(1=3-col interleaved inv), 0=legacy 1-col
 void set_gdp_trim_tri_override(int mode);         // -1=default(1=skip upper-tri zeros in wy_prep), 0=full 6xks
-void set_mx8_sb_exc4_override(int mode);          // 0=legacy s_exc (default), 1=lane-packed s_exc4+sc4_t
+void set_mx8_sb_exc4_override(int mode);          // -1=env, 0=legacy s_exc, 1=lane-packed s_exc4+sc4_t
 int launch_test_r6_mx8_sb_ln_parity(cudaStream_t stream);
 int launch_test_r8_w1_2np_parity(cudaStream_t stream);
 int launch_test_r8_w1_2x4_parity(cudaStream_t stream);

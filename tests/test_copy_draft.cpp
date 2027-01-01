@@ -1,5 +1,6 @@
 #include "nc_copy_draft.h"
 #include "nc_fused_multi.h"
+#include "nc_nano_tune.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -22,6 +23,23 @@ int main() {
                     static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
         ++failed;
     };
+    for (int mtp = 0; mtp <= 4; ++mtp) {
+        expect("R8 K1", nc::nano_conf_cap(mtp, true, -1, -1), std::min(mtp, 1));
+        expect("R8 K2", nc::nano_conf_cap(mtp, true, 0, -1), std::min(mtp, 2));
+        expect("R8 K3", nc::nano_conf_cap(mtp, true, 0, 0), std::min(mtp, 3));
+        expect("R8 p_max", nc::nano_conf_cap(mtp, false, -1, -1), std::min(mtp, 3));
+    }
+    using nc::nano_long_copy_fits;
+    expect("last short window", nano_long_copy_fits(true, 2043, 3, 2048, 32768), 1);
+    expect("crosses DSA", nano_long_copy_fits(true, 2044, 3, 2048, 32768), 0);
+    expect("first long window", nano_long_copy_fits(true, 2048, 3, 2048, 32768), 1);
+    expect("long copy at 16K", nano_long_copy_fits(true, 16384, 6, 2048, 32768), 1);
+    expect("legacy at 16K", nano_long_copy_fits(false, 16384, 6, 2048, 32768), 0);
+    expect("exact sequence fit", nano_long_copy_fits(true, 32760, 6, 2048, 32768), 1);
+    expect("past sequence end", nano_long_copy_fits(true, 32761, 6, 2048, 32768), 0);
+    expect("short sequence", nano_long_copy_fits(true, 1020, 3, 2048, 1024), 0);
+    expect("model DSA cutoff", nano_long_copy_fits(true, 4092, 3, 4096, 8192), 0);
+
     using nc::long_copy_depth;
     //                                          limit lanes mtp k found match whole room
     expect("long",             long_copy_depth(7, 1, 3, 3, 7, 12, true, 100), 7);
