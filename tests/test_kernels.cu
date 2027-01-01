@@ -69,8 +69,8 @@ void test_layer_pattern() {
 // ----------------------------------------------------------------------------
 // Test 2: Wide residual fused write + dual read + RMSNorm
 // ----------------------------------------------------------------------------
-void test_wide_residual(cudaStream_t stream) {
-    const int T = 4, D = 3072, S = 3;
+void test_wide_residual(cudaStream_t stream, int D, int S, bool with_extra = true) {
+    constexpr int T = 4;
     const float eps = 1e-5f, max_forget = 0.1f;
     std::mt19937 rng(101);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -79,7 +79,7 @@ void test_wide_residual(cudaStream_t stream) {
     std::vector<__nv_bfloat16> h_wl(S), h_rl(S), h_r1(S), h_r2(S), h_n1(D), h_n2(D);
     for (auto& v : h_streams) v = __float2bfloat16(dist(rng));
     for (auto& v : h_upd)     v = __float2bfloat16(dist(rng));
-    for (auto& v : h_ext)     v = __float2bfloat16(dist(rng));
+    for (auto& v : h_ext)     v = __float2bfloat16(with_extra ? dist(rng) : 0.0f);
     for (int s = 0; s < S; ++s) {
         h_wl[s] = __float2bfloat16(dist(rng));
         h_rl[s] = __float2bfloat16(dist(rng));
@@ -149,7 +149,7 @@ void test_wide_residual(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMemcpy(d_n2, h_n2.data(), D * 2, cudaMemcpyHostToDevice));
 
     launch_wide_write_dual_read_rmsnorm(
-        d_st, d_upd, d_ext, d_wl, d_rl, max_forget,
+        d_st, d_upd, with_extra ? d_ext : nullptr, d_wl, d_rl, max_forget,
         d_r1, d_n1, d_o1, d_r2, d_n2, d_o2, T, D, S, eps, stream);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -162,7 +162,38 @@ void test_wide_residual(cudaStream_t stream) {
         max_err = std::max(max_err, std::abs(double(__bfloat162float(got_o1[i])) - double(ref_o1[i])));
         max_err = std::max(max_err, std::abs(double(__bfloat162float(got_o2[i])) - double(ref_o2[i])));
     }
-    check_pass("Wide Residual fused write + dual read + RMSNorm", max_err < 0.02, max_err);
+    char label[96];
+    std::snprintf(label, sizeof(label), "Wide residual vs CPU (D=%d, S=%d, extra=%d)", D, S, with_extra);
+    check_pass(label, max_err < 0.02, max_err);
+
+    // At T <= 16 the MXFP8 path uses an independent scalar implementation with
+    // the same reduction order. Compare its BF16 outputs before quantization.
+    const size_t stream_bytes = h_streams.size() * sizeof(__nv_bfloat16);
+    const size_t out_bytes = got_o1.size() * sizeof(__nv_bfloat16);
+    std::vector<__nv_bfloat16> updated(h_streams.size()), ref(h_streams.size());
+    NC_CUDA_CHECK(cudaMemcpy(updated.data(), d_st, stream_bytes, cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(d_st, h_streams.data(), stream_bytes, cudaMemcpyHostToDevice));
+    NC_CUDA_CHECK(cudaMemsetAsync(d_o1, 0xff, out_bytes, stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(d_o2, 0xff, out_bytes, stream));
+    uint8_t *fp8, *scales;
+    NC_CUDA_CHECK(cudaMalloc(&fp8, T * D));
+    NC_CUDA_CHECK(cudaMalloc(&scales, mxfp8_lt_scale_bytes(T, D)));
+    launch_wide_write_read_rmsnorm_to_mxfp8_lt(
+        d_st, d_upd, with_extra ? d_ext : nullptr, d_wl, d_rl, max_forget,
+        d_r1, d_n1, d_o1, fp8, scales, d_r2, d_n2, d_o2, T, D, S, eps, stream);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    auto matches = [&](const std::vector<__nv_bfloat16>& got, const __nv_bfloat16* device) {
+        const size_t bytes = got.size() * sizeof(__nv_bfloat16);
+        NC_CUDA_CHECK(cudaMemcpy(ref.data(), device, bytes, cudaMemcpyDeviceToHost));
+        return std::memcmp(got.data(), ref.data(), bytes) == 0;
+    };
+    int diffs = !matches(updated, d_st);
+    diffs += !matches(got_o1, d_o1);
+    diffs += !matches(got_o2, d_o2);
+    std::snprintf(label, sizeof(label), "Wide residual bit parity (D=%d, S=%d, extra=%d)", D, S, with_extra);
+    check_pass(label, diffs == 0, diffs, "buffers_different");
+    cudaFree(fp8); cudaFree(scales);
 
     cudaFree(d_st); cudaFree(d_upd); cudaFree(d_ext); cudaFree(d_wl); cudaFree(d_rl);
     cudaFree(d_r1); cudaFree(d_r2); cudaFree(d_n1); cudaFree(d_n2); cudaFree(d_o1); cudaFree(d_o2);
@@ -17014,7 +17045,11 @@ int main(int argc, char** argv) {
     }
     if (p1 && !only_r6 && !only_r7 && !only_r8 && !only_r9 && !only_r10) {
         test_layer_pattern();
-        test_wide_residual(stream);
+        test_wide_residual(stream, 3072, 3);
+        test_wide_residual(stream, 3072, 3, /*with_extra=*/false);
+        test_wide_residual(stream, 3072, 2);
+        test_wide_residual(stream, 2944, 3);
+        test_wide_residual(stream, 5632, 3);
         test_relu2_and_router(stream);
         test_quant_gemm(lt, stream);
         test_moe_mxfp4(stream);
